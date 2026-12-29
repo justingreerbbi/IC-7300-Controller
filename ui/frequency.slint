@@ -1,0 +1,125 @@
+import { Palette, Button, LineEdit } from "std-widgets.slint";
+import { App } from "state.slint";
+import { Theme } from "controls.slint";
+
+component Digit {
+    in property <int> hertz;
+    in property <int> frequency;
+    in property <bool> selected;
+    in property <bool> enabled;
+    callback picked();
+    callback stepped(int);
+
+    private property <int> digit: mod(floor(root.frequency / root.hertz), 10);
+
+    width: 41px;
+    height: 78px;
+
+    Rectangle {
+        border-radius: 6px;
+        background: touch.has-hover && root.enabled ? Theme.hover : transparent;
+    }
+    Text {
+        text: root.digit;
+        font-size: 66px;
+        font-weight: 300;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.enabled && root.frequency >= root.hertz ? Palette.foreground : Theme.faint;
+    }
+    Rectangle {
+        y: parent.height - 4px;
+        width: 28px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.selected && root.enabled ? Palette.accent-background : transparent;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: ns-resize;
+        clicked => { root.picked(); }
+        scroll-event(e) => {
+            if e.delta-y != 0 {
+                root.stepped(e.delta-y > 0 ? 1 : -1);
+            }
+            accept
+        }
+    }
+}
+
+export component Frequency {
+    in property <bool> enabled;
+    private property <[int]> places: [10000000, 1000000, 100000, 10000, 1000, 100, 10, 1];
+    private property <int> selected: 4;
+
+    function step(direction: int) {
+        App.tune(direction * root.places[root.selected]);
+    }
+
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        spacing: 8px;
+        dial := FocusScope {
+            horizontal-stretch: 0;
+            enabled: root.enabled;
+            accessible-role: spinbox;
+            accessible-label: "Frequency in hertz";
+            accessible-value: App.frequency;
+            accessible-action-increment => { root.step(1); }
+            accessible-action-decrement => { root.step(-1); }
+            key-pressed(e) => {
+                if e.text == Key.UpArrow { root.step(1); return accept; }
+                if e.text == Key.DownArrow { root.step(-1); return accept; }
+                if e.text == Key.LeftArrow { root.selected = max(0, root.selected - 1); return accept; }
+                if e.text == Key.RightArrow { root.selected = min(7, root.selected + 1); return accept; }
+                reject
+            }
+            HorizontalLayout {
+                for place[i] in root.places: HorizontalLayout {
+                    if i == 2 || i == 5: Text {
+                        text: ".";
+                        width: 17px;
+                        font-size: 66px;
+                        font-weight: 300;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: root.enabled ? Theme.quiet : Theme.faint;
+                    }
+                    Digit {
+                        hertz: place;
+                        frequency: App.frequency;
+                        selected: i == root.selected;
+                        enabled: root.enabled;
+                        picked => { root.selected = i; dial.focus(); }
+                        stepped(d) => { App.tune(d * place); }
+                    }
+                }
+            }
+        }
+        Text {
+            text: "MHz";
+            color: Theme.quiet;
+            font-size: 15px;
+            vertical-alignment: bottom;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                Button { text: "−"; enabled: root.enabled; accessible-label: "Tune down"; clicked => { root.step(-1); } }
+                Button { text: "+"; enabled: root.enabled; accessible-label: "Tune up"; clicked => { root.step(1); } }
+            }
+            entry := LineEdit {
+                width: 132px;
+                enabled: root.enabled;
+                placeholder-text: "Go to MHz";
+                accepted(text) => {
+                    if App.go-to(text) { self.text = ""; }
+                }
+            }
+        }
+    }
+}

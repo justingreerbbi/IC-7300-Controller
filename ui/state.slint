@@ -1,0 +1,66 @@
+export struct PresetRow {
+    name: string,
+    detail: string,
+}
+
+export enum Link { searching, connected, offline }
+
+// Everything the window shows, set from Rust, and everything the user can ask for.
+export global App {
+    in property <Link> link: Link.searching;
+    in property <string> link-text;
+    in property <string> speed-hint;
+    in property <bool> ready;
+
+    in property <int> frequency;
+    in property <int> band: -1;
+    in property <[string]> bands;
+    in property <int> mode: -1;
+    in property <[string]> modes;
+    in property <bool> data;
+    in property <bool> has-data;
+    in property <int> filter: -1;
+    in property <int> width-step: -1;
+    in property <int> width-max: 40;
+    // Indexed like `Param` in radio.rs; -1 where the radio has no such setting right now.
+    in property <[int]> params;
+
+    in property <bool> transmitting;
+    in property <float> meter;
+    in property <string> meter-text;
+
+    in property <[PresetRow]> presets;
+    in-out property <int> active-preset: -1;
+    in property <string> suggested-name;
+
+    in-out property <string> notice;
+    in-out property <bool> can-undo;
+
+    in property <[string]> ports;
+    in-out property <int> port-index;
+
+    // Mode index and width step.
+    pure callback width-text(int, int) -> string;
+
+    callback tune(int);
+    callback go-to(string) -> bool;
+    callback set-mode(int);
+    callback set-data(bool);
+    callback set-filter(int);
+    callback set-width(int);
+    callback set-param(int, int);
+    callback set-band(int);
+    callback select-vfo(bool);
+    callback copy-vfo();
+
+    callback recall(int);
+    callback save-preset(string);
+    callback update-preset(int);
+    callback rename-preset(int, string);
+    callback delete-preset(int);
+    callback undo-delete();
+
+    callback find-radio();
+    callback choose-port(int);
+    callback refresh-ports();
+}

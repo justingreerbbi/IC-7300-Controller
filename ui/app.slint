@@ -1,0 +1,381 @@
+import { Palette, Button, LineEdit, ScrollView, ComboBox, AboutSlint, VerticalBox } from "std-widgets.slint";
+import { App, Link, PresetRow } from "state.slint";
+import { Theme, Label, Choices, Level, Toggle } from "controls.slint";
+import { Frequency } from "frequency.slint";
+
+export { App, Link, PresetRow }
+
+component PresetItem {
+    in property <PresetRow> preset;
+    in property <bool> active;
+    in property <bool> enabled;
+    callback recall();
+    callback update();
+    callback rename(string);
+    callback delete();
+    private property <bool> renaming;
+
+    changed active => { root.renaming = false; }
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.active ? Theme.line : touch.has-hover ? Theme.hover : transparent;
+        VerticalLayout {
+            row := Rectangle {
+                height: 48px;
+                accessible-role: button;
+                accessible-label: root.preset.name + ", " + root.preset.detail;
+                accessible-action-default => { root.recall(); }
+                touch := TouchArea {
+                    clicked => { root.recall(); }
+                }
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: root.preset.name; overflow: elide; font-weight: root.active ? 600 : 400; }
+                    Label { text: root.preset.detail; overflow: elide; }
+                }
+            }
+            if root.active && !root.renaming: HorizontalLayout {
+                padding: 6px;
+                padding-top: 0px;
+                spacing: 6px;
+                Button { text: "Update"; enabled: root.enabled; clicked => { root.update(); } }
+                Button { text: "Rename"; clicked => { root.renaming = true; } }
+                Button { text: "Delete"; clicked => { root.delete(); } }
+            }
+            if root.active && root.renaming: HorizontalLayout {
+                padding: 6px;
+                padding-top: 0px;
+                spacing: 6px;
+                field := LineEdit {
+                    init => { self.text = root.preset.name; self.focus(); }
+                    accepted(text) => { root.renaming = false; root.rename(text); }
+                }
+                Button { text: "Save"; clicked => { root.renaming = false; root.rename(field.text); } }
+            }
+        }
+    }
+}
+
+component Presets {
+    private property <bool> naming;
+
+    VerticalLayout {
+        padding: 16px;
+        padding-right: 12px;
+        spacing: 10px;
+        Text { text: "Presets"; font-size: 15px; font-weight: 600; }
+        if App.presets.length == 0: Text {
+            text: "Save the current frequency with its mode, filter and other settings. Click a preset to bring it all back.";
+            wrap: word-wrap;
+            color: Theme.quiet;
+            vertical-stretch: 1;
+        }
+        if App.presets.length > 0: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 2px;
+                for preset[i] in App.presets: PresetItem {
+                    preset: preset;
+                    active: i == App.active-preset;
+                    enabled: App.ready;
+                    recall => { App.recall(i); }
+                    update => { App.update-preset(i); }
+                    rename(name) => { App.rename-preset(i, name); }
+                    delete => { App.delete-preset(i); }
+                }
+            }
+        }
+        if !root.naming: Button {
+            text: "Save current as preset";
+            enabled: App.ready;
+            clicked => { root.naming = true; }
+        }
+        if root.naming: VerticalLayout {
+            spacing: 6px;
+            name := LineEdit {
+                accessible-label: "Preset name";
+                init => { self.text = App.suggested-name; self.focus(); self.select-all(); }
+                accepted(text) => { root.naming = false; App.save-preset(text); }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button { text: "Cancel"; clicked => { root.naming = false; } }
+                Button { text: "Save"; primary: true; clicked => { root.naming = false; App.save-preset(name.text); } }
+            }
+        }
+    }
+}
+
+component Meter {
+    height: 40px;
+    private property <[string]> marks: App.transmitting ? ["0", "", "", "", "50", "", "100 %"] : ["1", "3", "5", "7", "9", "+30", "+60"];
+    // Positions along the bar, as fractions of the radio's 0 to 241 meter scale.
+    private property <[float]> places: App.transmitting ? [0, 0, 0, 0, 0.593, 0, 0.884] : [0.055, 0.166, 0.277, 0.387, 0.498, 0.749, 1];
+
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            bar := Rectangle {
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.line;
+                clip: true;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * App.meter;
+                    background: App.transmitting ? Theme.warning : Palette.accent-background;
+                    animate width { duration: 100ms; }
+                }
+            }
+            Rectangle {
+                for mark[i] in root.marks: Label {
+                    text: mark;
+                    font-size: 11px;
+                    width: 40px;
+                    x: clamp(parent.width * root.places[i] - 20px, -20px, parent.width - 40px);
+                    y: 4px;
+                    horizontal-alignment: i == 6 && !App.transmitting ? right : center;
+                }
+            }
+        }
+        Text {
+            text: App.ready ? App.meter-text : "";
+            width: 132px;
+            horizontal-alignment: right;
+            vertical-alignment: top;
+            color: App.transmitting ? Theme.warning : Palette.foreground;
+        }
+    }
+}
+
+component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+    Label { text: root.title; }
+    @children
+}
+
+component Controls {
+    pure function param(i: int) -> int { App.params[i] }
+    pure function percent(i: int) -> string { round(App.params[i] / 2.55) + "%" }
+    pure function has(i: int) -> bool { App.ready && App.params[i] >= 0 }
+
+    VerticalLayout {
+        padding: 24px;
+        padding-top: 12px;
+        spacing: 18px;
+        alignment: start;
+
+        Frequency { enabled: App.ready; }
+        Meter { }
+
+        HorizontalLayout {
+            spacing: 24px;
+            Section {
+                title: "Band (m)";
+                horizontal-stretch: 1;
+                Choices { options: App.bands; selected: App.band; enabled: App.ready; chosen(i) => { App.set-band(i); } }
+            }
+            Section {
+                title: "VFO";
+                horizontal-stretch: 0;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "A"; enabled: App.ready; accessible-label: "Switch to VFO A"; clicked => { App.select-vfo(false); } }
+                    Button { text: "B"; enabled: App.ready; accessible-label: "Switch to VFO B"; clicked => { App.select-vfo(true); } }
+                    Button { text: "A = B"; enabled: App.ready; accessible-label: "Copy this VFO to the other"; clicked => { App.copy-vfo(); } }
+                    Toggle { label: "Split"; on: param(12) == 1; enabled: has(12); changed-by-user(v) => { App.set-param(12, v ? 1 : 0); } }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 24px;
+            Section {
+                title: "Mode";
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    spacing: 14px;
+                    Choices { options: App.modes; selected: App.mode; enabled: App.ready; chosen(i) => { App.set-mode(i); } }
+                    Toggle { label: "Data"; on: App.data; enabled: App.ready && App.has-data; changed-by-user(v) => { App.set-data(v); } }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 24px;
+            Section {
+                title: "Filter";
+                horizontal-stretch: 0;
+                Choices { width: 190px; options: ["FIL1", "FIL2", "FIL3"]; selected: App.filter - 1; enabled: App.ready; chosen(i) => { App.set-filter(i + 1); } }
+            }
+            Section {
+                title: "";
+                horizontal-stretch: 1;
+                width-level := Level {
+                    label: "Width";
+                    value: App.width-step;
+                    maximum: App.width-max;
+                    value-text: App.width-text(App.mode, self.shown);
+                    enabled: App.ready && App.width-step >= 0;
+                    changed-by-user(v) => { App.set-width(v); }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line; }
+
+        HorizontalLayout {
+            spacing: 40px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                width: (root.width - 88px) / 2;
+                spacing: 12px;
+                alignment: start;
+                Level { label: "Volume"; value: param(0); value-text: percent(0); enabled: has(0); changed-by-user(v) => { App.set-param(0, v); } }
+                Level { label: "RF gain"; value: param(1); value-text: percent(1); enabled: has(1); changed-by-user(v) => { App.set-param(1, v); } }
+                Level { label: "Squelch"; value: param(2); value-text: percent(2); enabled: has(2); changed-by-user(v) => { App.set-param(2, v); } }
+                Level { label: "Transmit power"; value: param(5); value-text: percent(5); enabled: has(5); changed-by-user(v) => { App.set-param(5, v); } }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 12px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "Preamp"; width: 60px; vertical-alignment: center; }
+                    Choices { options: ["Off", "1", "2"]; selected: param(6); enabled: has(6); chosen(i) => { App.set-param(6, i); } }
+                    Toggle { label: "Attenuator"; on: param(7) == 1; enabled: has(7); changed-by-user(v) => { App.set-param(7, v ? 1 : 0); } }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "AGC"; width: 60px; vertical-alignment: center; }
+                    Choices { options: ["Fast", "Mid", "Slow"]; selected: param(8) - 1; enabled: has(8); chosen(i) => { App.set-param(8, i + 1); } }
+                    Toggle { label: "Auto notch"; on: param(11) == 1; enabled: has(11); changed-by-user(v) => { App.set-param(11, v ? 1 : 0); } }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Toggle { width: 158px; label: "Noise blanker"; on: param(9) == 1; enabled: has(9); changed-by-user(v) => { App.set-param(9, v ? 1 : 0); } }
+                    Level { label: "Noise blanker level"; show-label: false; value: param(4); value-text: percent(4); enabled: has(4) && param(9) == 1; changed-by-user(v) => { App.set-param(4, v); } }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Toggle { width: 158px; label: "Noise reduction"; on: param(10) == 1; enabled: has(10); changed-by-user(v) => { App.set-param(10, v ? 1 : 0); } }
+                    Level { label: "Noise reduction level"; show-label: false; value: param(3); value-text: percent(3); enabled: has(3) && param(10) == 1; changed-by-user(v) => { App.set-param(3, v); } }
+                }
+            }
+        }
+    }
+}
+
+component Setup {
+    VerticalLayout {
+        padding: 24px;
+        padding-top: 12px;
+        spacing: 16px;
+        Text { text: "Radio connection"; font-size: 20px; font-weight: 600; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            ComboBox {
+                width: 300px;
+                accessible-label: "Serial port";
+                model: App.ports;
+                current-index <=> App.port-index;
+                selected => { App.choose-port(self.current-index); }
+            }
+            Button {
+                text: "Find my radio";
+                primary: true;
+                enabled: App.link != Link.searching;
+                clicked => { App.find-radio(); }
+            }
+        }
+        Text { text: App.link-text; color: App.link == Link.offline ? Theme.warning : Palette.foreground; wrap: word-wrap; }
+        if App.speed-hint != "": Text { text: App.speed-hint; color: Theme.quiet; wrap: word-wrap; }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            alignment: start;
+            AboutSlint { width: 160px; height: 100px; }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    in-out property <bool> settings-open;
+
+    title: "IC-7300 Controller";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1160px;
+    preferred-height: 660px;
+    min-width: 1080px;
+    min-height: 600px;
+    background: Palette.background;
+
+    HorizontalLayout {
+        Rectangle {
+            background: Theme.hover;
+            width: 264px;
+            Presets { width: 100%; height: 100%; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 52px;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 12px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                Rectangle {
+                    width: 8px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: App.link == Link.connected ? #2e9e5b : App.link == Link.offline ? Theme.warning : Theme.quiet;
+                    }
+                }
+                Text {
+                    text: App.link-text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    color: Theme.quiet;
+                }
+                Button {
+                    text: root.settings-open ? "Done" : "Connection";
+                    clicked => {
+                        root.settings-open = !root.settings-open;
+                        if root.settings-open { App.refresh-ports(); }
+                    }
+                }
+            }
+            if root.settings-open: Setup { vertical-stretch: 1; }
+            if !root.settings-open: ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                Controls { width: parent.visible-width; }
+            }
+            if App.notice != "": Rectangle {
+                height: 44px;
+                background: Theme.line;
+                HorizontalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 12px;
+                    Text { text: App.notice; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    if App.can-undo: Button { text: "Undo"; clicked => { App.undo-delete(); } }
+                    Button { text: "Dismiss"; clicked => { App.notice = ""; } }
+                }
+            }
+        }
+    }
+}
