@@ -1,36 +1,137 @@
-# IC-7300 Controller
+<p align="center">
+  <img src="assets/icon.png" width="96" alt="">
+</p>
 
-A native desktop app for controlling an Icom IC-7300 over its USB cable. One Rust codebase for
-Windows, macOS and Linux, with no web view.
+<h1 align="center">IC-7300 Controller</h1>
 
-- Finds the radio by its USB name and works out the serial speed on its own.
-- Tunes by scrolling over or selecting a digit, by typing a frequency, or by band button.
-- Controls mode, data mode, filter and width, volume, RF gain, squelch, preamp, attenuator, AGC,
-  noise blanker, noise reduction, auto notch, transmit power, VFO A/B and split.
-- Follows changes made on the radio, and shows the S-meter, or power and SWR while transmitting.
-- Presets save a frequency with its settings and bring them back in one click.
+<p align="center">
+  A native desktop app for controlling the Icom IC-7300 over its USB cable.
+</p>
 
-The app has no transmit button and never keys the radio. It also holds the serial control lines
-low, because the radio can be set to transmit on them.
+![The main window with the 20 m FT8 preset active](docs/images/main-dark.png)
 
-## Radio setup
+Plug in the radio, open the app, and it finds the IC-7300 and connects. Tune, change modes and
+filters, and save the frequencies you use as presets that bring back all their settings in one click.
 
-Connect the USB cable and turn the radio on. On Windows, install Icom's USB driver first if the
-radio does not appear. On Linux, your user must be in the `dialout` group.
+It is written in Rust with [Slint](https://slint.dev) and compiles to a single program with no web
+view. The code is shared between Windows, macOS and Linux.
 
-The default CI-V settings work. For a quicker response, set
-`MENU > SET > Connectors > CI-V > CI-V USB Baud Rate` to 115200.
+**Contents:** [Features](#features) · [Supported systems](#supported-systems) ·
+[Get started](#get-started) · [Using the app](#using-the-app) · [Presets](#presets) ·
+[Transmit safety](#transmit-safety) · [Troubleshooting](#troubleshooting) ·
+[Development](#development) · [License](#license)
 
-On macOS and Linux the system briefly raises the serial control lines whenever a port is opened.
-Leave `USB SEND` and `USB Keying` off on the radio unless another program needs them.
+## Features
+
+| Area | What you can do |
+|------|-----------------|
+| Connection | Find the radio and its serial speed automatically, or pick a port yourself. The app reconnects after the cable is unplugged or the radio is turned off. |
+| Tuning | Scroll over a digit, step with the arrow keys or buttons, or type a frequency. Covers the radio's full 0.030 to 74.800 MHz receive range. |
+| Bands | One button each for 160 to 6 meters. Each returns to where the radio was last tuned on that band. |
+| Modes | LSB, USB, CW, CW-R, RTTY, RTTY-R, AM and FM, with data mode where the radio offers it. |
+| Filters | FIL1, FIL2 and FIL3, with adjustable width. |
+| Receive | Volume, RF gain, squelch, preamp, attenuator, AGC, noise blanker, noise reduction and auto notch. |
+| VFO | Switch between A and B, copy one to the other, and turn split on or off. |
+| Transmit power | Set the power level. The app [cannot start a transmission](#transmit-safety). |
+| Meters | S-meter on receive. Power and SWR while the radio transmits. |
+| Presets | Save a frequency with its settings and recall everything in one click. |
+
+Changes made on the radio's own knobs and buttons show up in the app. It also follows your system's
+light or dark theme.
+
+![The main window in the light theme](docs/images/main-light.png)
+
+## Supported systems
+
+| System | Status |
+|--------|--------|
+| Windows 11 | Tested with an IC-7300 |
+| macOS | Not tested yet |
+| Linux | Not tested yet |
+
+Only the IC-7300 is supported. Other Icom radios use a different identity code, so the app does not
+connect to them.
+
+## Get started
+
+1. **Connect the radio** to the computer with a USB cable and turn it on.
+2. **Check the driver.** On Windows, install Icom's USB driver if the radio does not appear. On
+   Linux, add your user to the `dialout` group, then sign out and back in.
+3. **Build the app.** Install [Rust](https://rustup.rs), then run:
+
+   ```sh
+   git clone https://github.com/justingreerbbi/IC-7300-Controller.git
+   cd IC-7300-Controller
+   cargo build --release
+   ```
+
+4. **Open it.** The program is `target/release/ic7300-controller` (`.exe` on Windows).
+
+On Linux, install the build packages first. On Debian or Ubuntu:
+
+```sh
+sudo apt install libudev-dev libxkbcommon-dev libfontconfig1-dev pkg-config
+```
+
+For a macOS app bundle:
+
+```sh
+cargo install cargo-bundle
+cargo bundle --release
+```
+
+### Make it respond faster
+
+The app works at any CI-V speed the radio offers, but a slow setting makes it lag. On the radio, open
+`MENU > SET > Connectors > CI-V` and set `CI-V USB Baud Rate` to `115200`. The app adjusts by itself.
+
+## Using the app
+
+### Connect
+
+The app looks for the radio each time it opens. To search again or choose a port by hand, select
+**Connection**.
+
+![The connection page](docs/images/connection.png)
+
+### Tune
+
+- Scroll over any digit to change it.
+- Select a digit, then use the up and down arrow keys to change it, and left and right to move to the
+  next one.
+- Use **−** and **+** to step the underlined digit.
+- Type a frequency in **Go to MHz** and press Enter. `14.074`, `14,074` and `14.074.000` all work.
+
+The 60 m button goes to 5.3305 MHz USB, the first US channel, because the radio has no memory for that
+band. Band limits follow the US band plan and only decide which button is highlighted.
 
 ## Presets
 
-A preset stores frequency, mode, data mode, filter, filter width, attenuator, preamp, AGC, noise
-blanker, noise reduction, auto notch, RF gain, squelch and transmit power. Volume is left alone.
-Recalling a preset turns split off, so a transmission cannot go out on an unrelated frequency.
+<img src="docs/images/presets.png" width="260" align="right" alt="The preset list while saving a new preset">
 
-Presets live in `presets.json` in the app's config folder:
+Set the radio the way you want it, select **Save current as preset**, and give it a name. Click a
+preset to bring everything back.
+
+The selected preset has three more buttons:
+
+- **Update** replaces it with the radio's current settings.
+- **Rename** changes its name.
+- **Delete** removes it, with a short time to undo.
+
+A preset stores:
+
+- frequency, mode, data mode, filter and filter width
+- preamp, attenuator and AGC
+- noise blanker, noise reduction and their levels
+- auto notch, RF gain and squelch
+- transmit power
+
+Volume is left where you have it. Recalling a preset turns split off, so you cannot transmit on an
+unrelated frequency by mistake.
+
+<br clear="right">
+
+Presets are kept in `presets.json`, a readable file you can back up or copy to another computer:
 
 | System  | Folder |
 |---------|--------|
@@ -38,23 +139,77 @@ Presets live in `presets.json` in the app's config folder:
 | macOS   | `~/Library/Application Support/IC-7300-Controller` |
 | Linux   | `~/.config/ic-7300controller` |
 
-## Build
+To use another folder, set the `IC7300_DATA_DIR` environment variable.
 
-Install Rust from <https://rustup.rs>, then:
+## Transmit safety
 
-    cargo build --release
+The app has no transmit button and never sends the radio a command to transmit, send CW or start the
+tuner.
 
-The program is `target/release/ic7300-controller`. Linux also needs
-`libudev-dev libxkbcommon-dev libfontconfig1-dev pkg-config`.
+The IC-7300 can also be set to transmit when a program raises one of the USB port's control lines. The
+app keeps those lines low. On macOS and Linux, the system itself raises them for a moment whenever a
+port is opened, so leave `USB SEND` and `USB Keying` off on the radio unless another program needs
+them.
 
-For a macOS app bundle, run `cargo install cargo-bundle` and then `cargo bundle --release`.
+You are responsible for operating within your license.
 
-## Test
+## Troubleshooting
 
-    cargo test
-    cargo run --example probe                       # read a connected radio, change nothing
-    cargo run --example hardware_check -- --write   # change every setting, check it, restore it
+| What you see | What to do |
+|--------------|------------|
+| No IC-7300 found | Check the cable, that the radio is on, and on Windows that Icom's USB driver is installed. |
+| The port is in use by another program | Close other radio software, such as a logger or WSJT-X. Only one program can use the port at a time. The app connects when the port is free. |
+| The radio is connected but not answering | Turn the radio on. If it is on, check that `USB Serial Function` in its Connectors menu is set to `CI-V`. |
+| No permission to use the port (Linux) | Add your user to the `dialout` group, then sign out and back in. |
+| The app is slow to follow the radio | Raise the [CI-V speed](#make-it-respond-faster). |
+
+## Development
+
+| Path | Contents |
+|------|----------|
+| `src/civ.rs` | Icom CI-V message format |
+| `src/radio.rs` | Finding the radio and every command the app sends |
+| `src/worker.rs` | The thread that talks to the radio, so a slow link never freezes the window |
+| `src/store.rs` | Presets and settings on disk |
+| `src/main.rs` | Connects the window to the radio |
+| `ui/` | The interface, in Slint |
+
+Run the tests, which need no radio:
+
+```sh
+cargo test
+```
+
+With a radio connected and the app closed:
+
+```sh
+cargo run --example probe                       # reads the radio, changes nothing
+cargo run --example hardware_check -- --write   # changes each setting, checks it, restores it
+```
+
+`hardware_check` stops without changing anything if someone is using the radio. It never transmits.
+
+## License
+
+Copyright 2026 Justin Greer.
+
+Licensed under the [Apache License 2.0](LICENSE). You may use, change, share and sell this software,
+including in closed-source products. If you distribute it, or anything based on it, you must include
+the license and keep the credit to Justin Greer in the [NOTICE](NOTICE) file.
+
+If you use this project in your own work, a visible credit such as "Based on IC-7300 Controller by
+Justin Greer" is appreciated.
 
 ## Credits
 
-The interface uses [Slint](https://slint.dev) under its royalty-free license.
+<a href="https://slint.dev"><img src="docs/images/made-with-slint.svg" width="140" alt="Made with Slint"></a>
+
+The interface uses Slint under its
+[royalty-free license](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md).
+If you distribute your own version, keep the Slint badge in the app or on your download page, as that
+license asks.
+
+Screenshots were taken with a simulated radio.
+
+This is an independent project and is not affiliated with Icom. Icom and IC-7300 are names belonging
+to Icom Inc.

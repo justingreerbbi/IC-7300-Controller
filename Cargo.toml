@@ -2,6 +2,9 @@
 name = "ic7300-controller"
 version = "0.1.0"
 edition = "2024"
+authors = ["Justin Greer"]
+license = "Apache-2.0"
+repository = "https://github.com/justingreerbbi/IC-7300-Controller"
 description = "Native desktop controller for the Icom IC-7300 over USB"
 
 [dependencies]
