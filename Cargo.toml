@@ -8,6 +8,7 @@ repository = "https://github.com/justingreerbbi/IC-7300-Controller"
 description = "Native desktop controller for the Icom IC-7300 over USB"
 
 [dependencies]
+cpal = "0.18.2"
 directories = "6.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,6 +25,7 @@ codegen-units = 1
 strip = true
 
 [package.metadata.bundle]
+osx_info_plist_exts = ["assets/microphone.plist"]
 name = "IC-7300 Controller"
 identifier = "local.ic7300-controller"
 icon = ["assets/icon-1024.png"]

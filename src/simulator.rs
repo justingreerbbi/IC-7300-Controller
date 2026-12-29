@@ -34,6 +34,7 @@ struct Simulator {
     out: Vec<u8>,
     last_sweep: Instant,
     noise: u32,
+    transmitting_until: Instant,
 }
 
 impl Default for Simulator {
@@ -43,6 +44,11 @@ impl Default for Simulator {
             (vec![0x26, 0x00], vec![0x01, 0x01, 0x01]),
             (vec![0x1A, 0x03], vec![0x34]),
             (vec![0x15, 0x02], vec![0x01, 0x42]),
+            (vec![0x15, 0x11], vec![0x01, 0x43]),
+            (vec![0x15, 0x12], vec![0x00, 0x20]),
+            (vec![0x15, 0x13], vec![0x00, 0x30]),
+            (vec![0x14, 0x09], vec![0x01, 0x28]),
+            (vec![0x14, 0x0C], vec![0x00, 0x85]),
             (vec![0x14, 0x01], vec![0x00, 0x72]),
             (vec![0x14, 0x02], vec![0x02, 0x55]),
             (vec![0x14, 0x03], vec![0x00, 0x00]),
@@ -60,6 +66,7 @@ impl Default for Simulator {
             out: Vec::new(),
             last_sweep: Instant::now(),
             noise: 1,
+            transmitting_until: Instant::now(),
         }
     }
 }
@@ -72,11 +79,33 @@ impl Simulator {
     }
 
     fn answer(&mut self, body: &[u8]) {
-        let one_byte = matches!(body[0], 0x03 | 0x05 | 0x07 | 0x0F | 0x11);
+        let one_byte = matches!(body[0], 0x03 | 0x05 | 0x07 | 0x0F | 0x11 | 0x17);
         let (command, data) = body.split_at(if one_byte { 1 } else { 2 }.min(body.len()));
         let key = if command == [0x05] { vec![0x03] } else { command.to_vec() };
         match (command, data) {
             ([0x19, 0x00], []) => self.reply(&[0x19, 0x00, civ::IC7300]),
+            ([0x1C, 0x00], []) => {
+                let on = self.transmitting_until > Instant::now();
+                self.reply(&[0x1C, 0x00, on.into()]);
+            }
+            ([0x17], [0xFF]) => {
+                self.transmitting_until = Instant::now();
+                self.reply(&[civ::OK]);
+            }
+            ([0x17], text) if text.len() > crate::morse::CHUNK => self.reply(&[civ::NG]),
+            ([0x17], text) => {
+                let on = |key: &[u8], values: &[u8]| {
+                    self.registers.get(key).and_then(|v| v.first()).is_some_and(|v| values.contains(v))
+                };
+                if on(&[0x26, 0x00], &[0x03, 0x07]) && on(&[0x16, 0x47], &[1, 2]) {
+                    let level = self.registers.get(&[0x14, 0x0C][..]).and_then(|v| civ::decode_level(v));
+                    let wpm = crate::radio::key_speed_wpm(level.unwrap_or(0));
+                    let seconds = crate::morse::seconds(&String::from_utf8_lossy(text), wpm);
+                    self.transmitting_until =
+                        self.transmitting_until.max(Instant::now()) + Duration::from_secs_f32(seconds);
+                }
+                self.reply(&[civ::OK]);
+            }
             ([0x1A, 0x01], &[band, _]) => {
                 let hz = civ::decode_byte(band)
                     .and_then(|n| crate::bands::BANDS.iter().find(|b| b.memory == Some(n)))

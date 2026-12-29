@@ -1,19 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use ic7300_controller::audio::{self, AudioEvent, Listener};
 use ic7300_controller::bands::{BANDS, band_at};
+use ic7300_controller::morse::{self, Heard, Reception};
 use ic7300_controller::radio::{self, MAX_HZ, MIN_HZ, Meters, Mode, Param, PortEntry};
 use ic7300_controller::scope::{History, SPANS, Sweep};
 use ic7300_controller::store::{self, Config, Preset, Store};
-use ic7300_controller::worker::{self, Command, Event, Snapshot};
+use ic7300_controller::worker::{self, Command, Event, SendState, Snapshot};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
 
 const NOTICE_TIME: Duration = Duration::from_secs(8);
+/// Older Morse lines are dropped to keep the window quick.
+const MAX_LINES: usize = 300;
 
 /// Everything the window's callbacks share. Lives on the UI thread.
 struct Desk {
@@ -28,6 +33,19 @@ struct Desk {
     params: Rc<VecModel<i32>>,
     notice_timer: Timer,
     history: History,
+    morse: MorseDesk,
+}
+
+/// The Morse window and what it shows. The lines outlive the window being closed.
+#[derive(Default)]
+struct MorseDesk {
+    window: Option<MorseWindow>,
+    listener: Option<Listener>,
+    lines: Rc<VecModel<MorseLine>>,
+    inputs: Vec<String>,
+    /// The message on its way out.
+    sending: Option<i32>,
+    last_id: i32,
 }
 
 type Shared = Rc<RefCell<Desk>>;
@@ -72,6 +90,7 @@ fn main() -> Result<(), slint::PlatformError> {
         params,
         notice_timer: Timer::default(),
         history: History::default(),
+        morse: MorseDesk::default(),
     };
     desk.list_ports();
     desk.show_presets(None);
@@ -93,7 +112,16 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // The Morse window must not keep the app running on its own.
+    window.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
     let result = window.run();
+    let morse_window = desk.borrow_mut().morse.window.take();
+    drop(morse_window);
+    desk.borrow_mut().morse.listener = None;
+    DESK.take();
     // Dropping the real sender ends the radio thread, which first tidies up on the radio.
     desk.borrow_mut().radio = std::sync::mpsc::channel().0;
     let _ = radio_thread.join();
@@ -153,6 +181,9 @@ fn connect_callbacks(app: &App, desk: &Shared) {
     on!(on_delete_preset, |d, i| d.delete_preset(i as usize));
     on!(on_undo_delete, |d| d.undo_delete());
 
+    let shared = desk.clone();
+    app.on_open_morse(move || open_morse(&shared));
+
     on!(on_refresh_ports, |d| d.list_ports());
     on!(on_find_radio, |d| {
         d.config.port = None;
@@ -165,7 +196,280 @@ fn connect_callbacks(app: &App, desk: &Shared) {
     });
 }
 
+fn open_morse(desk: &Shared) {
+    if desk.borrow().morse.window.is_none() {
+        let window = match MorseWindow::new() {
+            Ok(window) => window,
+            Err(e) => {
+                return desk.borrow_mut().notify(format!("Could not open the Morse window: {e}"), false);
+            }
+        };
+        connect_morse_callbacks(&window, desk);
+        desk.borrow_mut().morse.window = Some(window);
+    }
+    let mut d = desk.borrow_mut();
+    if d.morse.listener.is_none() {
+        d.list_inputs();
+        d.listen();
+    }
+    d.show_morse();
+    let window = d.morse.window.as_ref().map(|w| w.clone_strong());
+    drop(d);
+    if let Some(window) = window {
+        let _ = window.show();
+        window.invoke_focus_text();
+    }
+}
+
+fn connect_morse_callbacks(window: &MorseWindow, desk: &Shared) {
+    let morse = window.global::<Morse>();
+    morse.set_lines(ModelRc::from(desk.borrow().morse.lines.clone()));
+    macro_rules! on {
+        ($setter:ident, |$d:ident $(, $arg:ident)*| $body:expr) => {{
+            let desk = desk.clone();
+            morse.$setter(move |$($arg),*| {
+                #[allow(unused_mut)]
+                let mut $d = desk.borrow_mut();
+                $body
+            });
+        }};
+    }
+    on!(on_send, |d, text| d.send_morse(&text));
+    on!(on_stop, |d| d.send(Command::StopMorse));
+    on!(on_clear, |d| d.morse.lines.clear());
+    on!(on_fix_hurdle, |d| match d.morse_hurdle() {
+        Some(Hurdle::NotCw) => d.send(Command::Mode(Mode::Cw)),
+        Some(Hurdle::NoBreakIn) => d.send(Command::Set(Param::BreakIn, 1)),
+        _ => {}
+    });
+    on!(on_set_speed, |d, v| d.send(Command::Set(Param::KeySpeed, v as u16)));
+    on!(on_set_power, |d, v| d.send(Command::Set(Param::Power, v as u16)));
+    on!(on_set_break_in, |d, on| d.send(Command::Set(Param::BreakIn, on.into())));
+    on!(on_choose_input, |d, i| {
+        d.config.audio = (i as usize).checked_sub(1).and_then(|i| d.morse.inputs.get(i)).cloned();
+        d.save_config();
+        d.listen();
+    });
+
+    let desk = desk.clone();
+    window.window().on_close_requested(move || {
+        let mut d = desk.borrow_mut();
+        d.send(Command::StopMorse);
+        d.morse.listener = None;
+        d.end_live_line();
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+/// What keeps the radio from sending Morse.
+enum Hurdle {
+    Offline,
+    NotCw,
+    NoBreakIn,
+}
+
 impl Desk {
+    fn with_morse(&self, f: impl FnOnce(Morse)) {
+        if let Some(window) = &self.morse.window {
+            f(window.global::<Morse>());
+        }
+    }
+
+    fn list_inputs(&mut self) {
+        self.morse.inputs = audio::inputs();
+        // Keep a chosen input in the list while it is unplugged.
+        if let Some(name) = &self.config.audio
+            && !self.morse.inputs.contains(name)
+        {
+            self.morse.inputs.push(name.clone());
+        }
+        let names = std::iter::once("Radio (USB)").chain(self.morse.inputs.iter().map(String::as_str));
+        let selected = self.morse.inputs.iter().position(|n| Some(n) == self.config.audio.as_ref());
+        self.with_morse(|m| {
+            m.set_inputs(labels(names));
+            m.set_input_index(selected.map_or(0, |i| i as i32 + 1));
+        });
+    }
+
+    fn listen(&mut self) {
+        self.end_live_line();
+        self.with_morse(|m| {
+            m.set_audio_problem("".into());
+            m.set_reception("".into());
+        });
+        self.morse.listener = Some(audio::listen(self.config.audio.clone(), |event| {
+            let _ = slint::invoke_from_event_loop(move || {
+                DESK.with_borrow(|desk| {
+                    if let Some(desk) = desk {
+                        desk.borrow_mut().on_audio(event);
+                    }
+                });
+            });
+        }));
+        self.guide_listener();
+    }
+
+    /// Tells the listener where to listen, and when what it hears is not a received signal.
+    fn guide_listener(&self) {
+        let Some(listener) = &self.morse.listener else { return };
+        if let Some(level) = self.state.params[Param::CwPitch as usize] {
+            listener.controls.pitch.store(radio::cw_pitch_hz(level), Relaxed);
+        }
+        let cw = self.state.mode.is_some_and(|m| m.mode.is_cw());
+        let muted = !cw || self.state.meters.transmitting || self.morse.sending.is_some();
+        listener.controls.muted.store(muted, Relaxed);
+        if !cw {
+            self.with_morse(|m| m.set_reception("Listens when the radio is in CW".into()));
+        }
+    }
+
+    fn on_audio(&mut self, event: AudioEvent) {
+        // An event can still be on its way when the window closes.
+        if self.morse.listener.is_none() {
+            return;
+        }
+        match event {
+            AudioEvent::Listening(_) => self.with_morse(|m| m.set_audio_problem("".into())),
+            AudioEvent::Problem(text) => {
+                self.end_live_line();
+                self.with_morse(|m| m.set_audio_problem(text.into()));
+            }
+            AudioEvent::Reception(r) => self.with_morse(|m| m.set_reception(describe_reception(&r).into())),
+            AudioEvent::Heard(Heard::Partial(text)) => self.hear(&text, true),
+            AudioEvent::Heard(Heard::Done(text)) => self.hear(&text, false),
+        }
+    }
+
+    fn live_line(&self) -> Option<(usize, MorseLine)> {
+        let lines = &self.morse.lines;
+        (0..lines.row_count()).rev().find_map(|i| lines.row_data(i).filter(|l| l.live).map(|l| (i, l)))
+    }
+
+    fn end_live_line(&self) {
+        if let Some((i, line)) = self.live_line() {
+            self.morse.lines.set_row_data(i, MorseLine { live: false, status: "".into(), ..line });
+        }
+    }
+
+    fn hear(&mut self, text: &str, live: bool) {
+        let status = if live { "Receiving…" } else { "" };
+        match self.live_line() {
+            Some((i, line)) => {
+                let line = MorseLine { text: text.into(), live, status: status.into(), ..line };
+                self.morse.lines.set_row_data(i, line);
+            }
+            None => {
+                self.add_line(MorseLine {
+                    text: text.into(),
+                    live,
+                    status: status.into(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn add_line(&mut self, line: MorseLine) -> i32 {
+        self.morse.last_id += 1;
+        let id = self.morse.last_id;
+        self.morse.lines.push(MorseLine { id, time: utc_now()[..5].into(), ..line });
+        if self.morse.lines.row_count() > MAX_LINES {
+            self.morse.lines.remove(0);
+        }
+        id
+    }
+
+    fn morse_notice(&self, text: &str) {
+        self.with_morse(|m| m.set_notice(text.into()));
+    }
+
+    /// Returns whether the message was taken, so that the text box can be emptied.
+    fn send_morse(&mut self, text: &str) -> bool {
+        let text = match morse::clean(text) {
+            Ok(text) if text.is_empty() => return false,
+            Ok(text) => text,
+            Err(unsupported) => {
+                self.morse_notice(&format!("The radio cannot send these in Morse: {unsupported}"));
+                return false;
+            }
+        };
+        if self.morse.sending.is_some() || self.morse_hurdle().is_some() {
+            return false;
+        }
+        self.morse_notice("");
+        let line = MorseLine {
+            text: text.as_str().into(),
+            sent: true,
+            status: "Sending…".into(),
+            ..Default::default()
+        };
+        let id = self.add_line(line);
+        self.morse.sending = Some(id);
+        self.send(Command::SendMorse { id: id as u32, text });
+        self.show_morse();
+        true
+    }
+
+    fn on_send_state(&mut self, id: i32, state: SendState) {
+        let (status, failed) = match &state {
+            SendState::Sending => ("Sending…".to_string(), false),
+            SendState::Sent => (String::new(), false),
+            SendState::Stopped => ("Stopped before the end".to_string(), true),
+            SendState::Failed(reason) => (format!("Not sent. {reason}."), true),
+        };
+        let lines = &self.morse.lines;
+        let found =
+            (0..lines.row_count()).rev().find_map(|i| Some((i, lines.row_data(i).filter(|l| l.id == id)?)));
+        if let Some((i, line)) = found {
+            lines.set_row_data(i, MorseLine { status: status.into(), failed, ..line });
+        }
+        if state != SendState::Sending && self.morse.sending == Some(id) {
+            self.morse.sending = None;
+        }
+        self.show_morse();
+    }
+
+    fn morse_hurdle(&self) -> Option<Hurdle> {
+        match self.state.mode {
+            None => Some(Hurdle::Offline),
+            Some(m) if !m.mode.is_cw() => Some(Hurdle::NotCw),
+            _ if self.state.params[Param::BreakIn as usize].unwrap_or(0) == 0 => Some(Hurdle::NoBreakIn),
+            _ => None,
+        }
+    }
+
+    fn show_morse(&self) {
+        self.guide_listener();
+        let hurdle = self.morse_hurdle();
+        let level = |p: Param| self.state.params[p as usize].map_or(-1, i32::from);
+        let (text, fix) = match hurdle {
+            Some(Hurdle::Offline) => ("The radio is not connected.".to_string(), ""),
+            Some(Hurdle::NotCw) => {
+                let mode = self.state.mode.map_or("", |m| m.mode.label());
+                (format!("The radio is in {mode}. Morse needs CW."), "Switch to CW")
+            }
+            Some(Hurdle::NoBreakIn) => (
+                "Break-in is off, so the radio will not transmit your messages.".to_string(),
+                "Turn on break-in",
+            ),
+            None => (String::new(), ""),
+        };
+        self.with_morse(|m| {
+            m.set_tuned_to(match hurdle {
+                Some(Hurdle::Offline) => "No radio".into(),
+                _ => describe(self.state.frequency, &self.state).into(),
+            });
+            m.set_transmitting(self.state.meters.transmitting);
+            m.set_sending(self.morse.sending.is_some());
+            m.set_can_send(hurdle.is_none());
+            m.set_hurdle(text.into());
+            m.set_hurdle_fix(fix.into());
+            m.set_speed(level(Param::KeySpeed));
+            m.set_power(level(Param::Power));
+            m.set_break_in(level(Param::BreakIn));
+        });
+    }
+
     fn with_app(&self, f: impl FnOnce(App)) {
         if let Some(window) = self.window.upgrade() {
             f(window.global::<App>());
@@ -237,11 +541,19 @@ impl Desk {
             }
             Event::Sweeps(sweeps) => self.show_sweeps(sweeps),
             Event::Notice(text) => self.notify(text, false),
+            Event::Morse(id, state) => self.on_send_state(id as i32, state),
             Event::State(state) => self.show_state(state),
         }
     }
 
-    fn show_link(&self, link: Link, text: String, hint: &str) {
+    fn show_link(&mut self, link: Link, text: String, hint: &str) {
+        if link != Link::Connected {
+            if let Some(id) = self.morse.sending {
+                self.on_send_state(id, SendState::Failed("The connection to the radio was lost".into()));
+            }
+            self.state = Snapshot::default();
+            self.show_morse();
+        }
         self.with_app(|app| {
             app.set_link(link);
             app.set_link_text(text.into());
@@ -278,6 +590,7 @@ impl Desk {
         });
         self.state = state;
         self.show_passband();
+        self.show_morse();
     }
 
     fn show_sweeps(&mut self, sweeps: Vec<Sweep>) {
@@ -441,6 +754,14 @@ impl Desk {
             self.presets_changed(Some(&preset));
             self.with_app(|app| app.set_notice("".into()));
         }
+    }
+}
+
+fn describe_reception(r: &Reception) -> String {
+    match r.wpm {
+        Some(wpm) => format!("Hearing Morse at {wpm:.0} WPM, {:.0} Hz", r.pitch),
+        None if r.tone => format!("Hearing a tone at {:.0} Hz", r.pitch),
+        None => "Listening".into(),
     }
 }
 

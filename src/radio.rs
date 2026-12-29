@@ -1,7 +1,8 @@
 //! Talks to an IC-7300 over its USB serial port.
 //!
-//! Nothing here can key the transmitter: there is no PTT, CW or tuner-start command, and the
-//! serial control lines are held low because the radio can be set to transmit on DTR or RTS.
+//! `send_cw` is the only thing here that can key the transmitter. There is no PTT or tuner-start
+//! command, and the serial control lines are held low because the radio can be set to transmit on
+//! DTR or RTS.
 
 use crate::civ::{self, Decoder, Frame};
 use crate::scope::{Assembler, Sweep};
@@ -89,6 +90,10 @@ impl Mode {
         }
     }
 
+    pub fn is_cw(self) -> bool {
+        matches!(self, Mode::Cw | Mode::CwR)
+    }
+
     pub fn has_data(self) -> bool {
         matches!(self, Mode::Lsb | Mode::Usb | Mode::Am | Mode::Fm)
     }
@@ -166,10 +171,13 @@ pub enum Param {
     Nr,
     AutoNotch,
     Split,
+    KeySpeed,
+    CwPitch,
+    BreakIn,
 }
 
 impl Param {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 16;
     pub const ALL: [Param; Param::COUNT] = [
         Param::Volume,
         Param::RfGain,
@@ -184,6 +192,9 @@ impl Param {
         Param::Nr,
         Param::AutoNotch,
         Param::Split,
+        Param::KeySpeed,
+        Param::CwPitch,
+        Param::BreakIn,
     ];
 
     pub fn from_index(i: usize) -> Option<Param> {
@@ -205,6 +216,9 @@ impl Param {
             Param::Nr => "noise reduction",
             Param::AutoNotch => "auto notch",
             Param::Split => "split",
+            Param::KeySpeed => "key speed",
+            Param::CwPitch => "CW pitch",
+            Param::BreakIn => "break-in",
         }
     }
 
@@ -223,6 +237,9 @@ impl Param {
             Param::AutoNotch => &[0x16, 0x41],
             Param::Attenuator => &[0x11],
             Param::Split => &[0x0F],
+            Param::KeySpeed => &[0x14, 0x0C],
+            Param::CwPitch => &[0x14, 0x09],
+            Param::BreakIn => &[0x16, 0x47],
         }
     }
 
@@ -233,7 +250,7 @@ impl Param {
     pub fn max(self) -> u16 {
         match self {
             p if p.is_level() => 255,
-            Param::Preamp => 2,
+            Param::Preamp | Param::BreakIn => 2,
             Param::Agc => 3,
             _ => 1,
         }
@@ -521,6 +538,17 @@ impl Radio {
         civ::decode_level(&self.read(&[0x15, which])?).ok_or(Error::BadReply)
     }
 
+    /// Transmits up to 30 characters as Morse, if the radio is in CW with break-in on.
+    pub fn send_cw(&mut self, text: &str) -> Result<()> {
+        // Never repeated on a timeout, because the radio may already be sending it.
+        self.request(&[0x17], text.as_bytes()).map(|_| ())
+    }
+
+    /// Cuts off the message being sent.
+    pub fn stop_cw(&mut self) -> Result<()> {
+        self.write(&[0x17], &[0xFF])
+    }
+
     pub fn select_vfo(&mut self, b: bool) -> Result<()> {
         self.write(&[0x07], &[b.into()])
     }
@@ -563,6 +591,20 @@ fn describe_open_error(path: &str, e: &serialport::Error) -> String {
         }
         _ => format!("Could not open {path}: {e}"),
     }
+}
+
+/// The radio's key speed setting covers 6 to 48 words per minute.
+pub fn key_speed_wpm(level: u16) -> f32 {
+    6.0 + f32::from(level) * 42.0 / 255.0
+}
+
+pub fn key_speed_level(wpm: u16) -> u16 {
+    ((f32::from(wpm.clamp(6, 48)) - 6.0) * 255.0 / 42.0).round() as u16
+}
+
+/// The radio's CW pitch setting covers 300 to 900 Hz.
+pub fn cw_pitch_hz(level: u16) -> u32 {
+    300 + u32::from(level) * 600 / 255
 }
 
 /// A serial port as the settings page lists it.

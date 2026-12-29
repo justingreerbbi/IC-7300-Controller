@@ -1,0 +1,2 @@
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Listens to the radio's USB sound input to read Morse code.</string>

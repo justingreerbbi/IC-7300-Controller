@@ -1,5 +1,7 @@
+pub mod audio;
 pub mod bands;
 pub mod civ;
+pub mod morse;
 pub mod radio;
 pub mod scope;
 pub mod simulator;

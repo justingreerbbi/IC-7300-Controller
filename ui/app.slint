@@ -5,6 +5,7 @@ import { Frequency } from "frequency.slint";
 import { Scope, ScopeHelp } from "scope.slint";
 
 export { App, Link, PresetRow }
+export { MorseWindow, Morse, MorseLine } from "morse.slint";
 
 component PresetItem {
     in property <PresetRow> preset;
@@ -354,6 +355,7 @@ export component MainWindow inherits Window {
                     color: Theme.quiet;
                 }
                 Text { text: App.utc; vertical-alignment: center; color: Theme.quiet; }
+                Button { text: "Morse"; clicked => { App.open-morse(); } }
                 Button {
                     text: root.settings-open ? "Done" : "Connection";
                     clicked => {

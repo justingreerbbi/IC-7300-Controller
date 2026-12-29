@@ -1,9 +1,11 @@
 //! Owns the radio on its own thread, so a slow serial line never stalls the window.
 
 use crate::bands::{BANDS, SIXTY_METERS};
+use crate::morse;
 use crate::radio::{self, Error, Found, MAX_HZ, MIN_HZ, Meters, Mode, ModeSet, Param, Radio, Result};
 use crate::scope::Sweep;
 use crate::store::Preset;
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,6 +38,12 @@ pub enum Command {
     /// Half-width of the scope in hertz.
     Span(u32),
     ScopeFixed(bool),
+    /// Transmits text as Morse. It must already be cleaned.
+    SendMorse {
+        id: u32,
+        text: String,
+    },
+    StopMorse,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -60,6 +68,28 @@ pub enum Event {
     /// Whether the radio will stream its scope at its current settings.
     ScopeAvailable(bool),
     Sweeps(Vec<Sweep>),
+    /// How a message handed over with `SendMorse` is getting on.
+    Morse(u32, SendState),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SendState {
+    Sending,
+    Sent,
+    Stopped,
+    Failed(String),
+}
+
+/// A Morse message on its way out.
+struct Sending {
+    id: u32,
+    pieces: VecDeque<String>,
+    wpm: f32,
+    /// When the radio should be done with what it already has.
+    ready_at: Instant,
+    /// Whether the radio has been seen transmitting.
+    on_air: bool,
+    started: Instant,
 }
 
 /// The thread ends, and puts the radio's scope switches back, when the sender is dropped.
@@ -165,11 +195,15 @@ struct Session {
     primed: bool,
     silence: u32,
     last_poll: Instant,
+    sending: Option<Sending>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // Nothing to do if the radio is already gone.
+        if self.sending.is_some() {
+            let _ = self.radio.stop_cw();
+        }
         let _ = self.radio.stop_scope();
     }
 }
@@ -184,6 +218,7 @@ impl Session {
             primed: false,
             silence: 0,
             last_poll: Instant::now(),
+            sending: None,
         }
     }
 
@@ -191,6 +226,27 @@ impl Session {
     fn step(&mut self, queue: Vec<Command>, emit: &dyn Fn(Event)) -> Result<()> {
         let before = self.state.clone();
         for command in queue {
+            match command {
+                Command::SendMorse { id, text } => {
+                    self.start_morse(id, &text, emit)?;
+                    continue;
+                }
+                Command::StopMorse => {
+                    self.stop_morse(emit)?;
+                    continue;
+                }
+                // A message must not carry on somewhere the operator did not mean it to go.
+                Command::Frequency(_)
+                | Command::Tune(_)
+                | Command::Mode(_)
+                | Command::Data(_)
+                | Command::Band(_)
+                | Command::Vfo(_)
+                | Command::CopyVfo
+                | Command::Recall(_)
+                | Command::Set(Param::Split | Param::BreakIn, _) => self.stop_morse(emit)?,
+                _ => {}
+            }
             match self.run(&command) {
                 Err(Error::Port(e)) => return Err(Error::Port(e)),
                 Err(e) => emit(Event::Notice(e.to_string())),
@@ -210,6 +266,7 @@ impl Session {
                 }
             }
         }
+        self.continue_morse(emit)?;
         if self.primed && self.state != before {
             emit(Event::State(self.state.clone()));
         }
@@ -263,7 +320,7 @@ impl Session {
 
     fn run(&mut self, command: &Command) -> Result<Option<String>> {
         match command {
-            Command::Connect { .. } => {}
+            Command::Connect { .. } | Command::SendMorse { .. } | Command::StopMorse => {}
             Command::Frequency(hz) => self.tune_to(*hz)?,
             Command::Tune(delta) => {
                 let hz = self.state.frequency.saturating_add_signed(*delta);
@@ -311,6 +368,97 @@ impl Session {
             Command::Recall(preset) => return self.recall(preset),
         }
         Ok(None)
+    }
+
+    fn start_morse(&mut self, id: u32, text: &str, emit: &dyn Fn(Event)) -> Result<()> {
+        let mut check = || -> Result<Option<&str>> {
+            // Ask the radio itself, because the last poll may be a second or two old.
+            if self.sending.is_some() {
+                return Ok(Some("Another message is still being sent"));
+            }
+            if !self.radio.mode()?.mode.is_cw() {
+                return Ok(Some("The radio is not in CW"));
+            }
+            if self.radio.param(Param::BreakIn)? == 0 {
+                return Ok(Some("Break-in is off"));
+            }
+            Ok(None)
+        };
+        match check() {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                emit(Event::Morse(id, SendState::Failed(reason.into())));
+                return Ok(());
+            }
+            Err(Error::Port(e)) => return Err(Error::Port(e)),
+            Err(e) => {
+                emit(Event::Morse(id, SendState::Failed(e.to_string())));
+                return Ok(());
+            }
+        }
+        let level = known(self.radio.param(Param::KeySpeed))?.unwrap_or(0);
+        self.sending = Some(Sending {
+            id,
+            pieces: morse::chunks(text),
+            wpm: radio::key_speed_wpm(level),
+            ready_at: Instant::now(),
+            on_air: false,
+            started: Instant::now(),
+        });
+        emit(Event::Morse(id, SendState::Sending));
+        self.continue_morse(emit)
+    }
+
+    /// Hands over the next piece when the radio is about done with the last one.
+    fn continue_morse(&mut self, emit: &dyn Fn(Event)) -> Result<()> {
+        let Some(sending) = &mut self.sending else { return Ok(()) };
+        sending.on_air |= self.state.meters.transmitting;
+        let now = Instant::now();
+        if now < sending.ready_at {
+            return Ok(());
+        }
+        let Some(piece) = sending.pieces.front() else {
+            // Break-in holds the transmitter for a moment after the last letter.
+            if self.state.meters.transmitting && now < sending.ready_at + Duration::from_secs(3) {
+                return Ok(());
+            }
+            // A single short letter can slip between two polls.
+            let brief = now - sending.started < Duration::from_secs(1);
+            let (id, on_air) = (sending.id, sending.on_air || brief);
+            self.sending = None;
+            let state =
+                if on_air { SendState::Sent } else { SendState::Failed("The radio did not transmit".into()) };
+            emit(Event::Morse(id, state));
+            return Ok(());
+        };
+        match self.radio.send_cw(piece) {
+            Ok(()) => {
+                sending.ready_at = now + Duration::from_secs_f32(morse::seconds(piece, sending.wpm));
+                sending.pieces.pop_front();
+                Ok(())
+            }
+            // Still busy with the last piece. Give up if that goes on for too long.
+            Err(Error::Rejected) if sending.on_air && now < sending.ready_at + Duration::from_secs(10) => {
+                Ok(())
+            }
+            Err(Error::Port(e)) => Err(Error::Port(e)),
+            Err(e) => {
+                let id = sending.id;
+                self.sending = None;
+                let _ = self.radio.stop_cw();
+                emit(Event::Morse(id, SendState::Failed(e.to_string())));
+                Ok(())
+            }
+        }
+    }
+
+    fn stop_morse(&mut self, emit: &dyn Fn(Event)) -> Result<()> {
+        let Some(sending) = &self.sending else { return Ok(()) };
+        let id = sending.id;
+        self.radio.stop_cw()?;
+        self.sending = None;
+        emit(Event::Morse(id, SendState::Stopped));
+        Ok(())
     }
 
     fn tune_to(&mut self, hz: u64) -> Result<()> {
@@ -378,6 +526,69 @@ fn known<T>(r: Result<T>) -> Result<Option<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs commands against the simulated radio and returns what became of the messages.
+    fn converse(commands: Vec<(u64, Command)>, until_ms: u64) -> Vec<(u32, SendState)> {
+        let mut session = Session::new(crate::simulator::connect().radio);
+        let log = std::cell::RefCell::new(Vec::new());
+        let emit = |e| {
+            if let Event::Morse(id, state) = e {
+                log.borrow_mut().push((id, state));
+            }
+        };
+        let start = Instant::now();
+        let mut commands = commands.into_iter().peekable();
+        while start.elapsed() < Duration::from_millis(until_ms) {
+            let due = |(at, _): &(u64, Command)| start.elapsed() >= Duration::from_millis(*at);
+            let mut queue = Vec::new();
+            while let Some((_, c)) = commands.next_if(due) {
+                queue.push(c);
+            }
+            session.step(queue, &emit).unwrap();
+        }
+        drop(session);
+        log.into_inner()
+    }
+
+    fn morse(id: u32, text: &str) -> Command {
+        Command::SendMorse { id, text: text.into() }
+    }
+
+    fn ready() -> Vec<(u64, Command)> {
+        vec![
+            (0, Command::Mode(Mode::Cw)),
+            (0, Command::Set(Param::BreakIn, 1)),
+            (0, Command::Set(Param::KeySpeed, 255)),
+        ]
+    }
+
+    #[test]
+    fn sends_a_long_message_in_pieces() {
+        let mut commands = ready();
+        // 36 characters, so two pieces.
+        commands.push((0, morse(1, "EEEE EEEE EEEE EEEE EEEE EEEE EEEE E")));
+        assert_eq!(converse(commands, 5_000), [(1, SendState::Sending), (1, SendState::Sent)]);
+    }
+
+    #[test]
+    fn refuses_to_send_without_cw_and_break_in() {
+        let failed = |id, why: &str| (id, SendState::Failed(why.into()));
+        let commands = vec![(0, morse(1, "K")), (0, Command::Mode(Mode::Cw)), (0, morse(2, "K"))];
+        assert_eq!(
+            converse(commands, 200),
+            [failed(1, "The radio is not in CW"), failed(2, "Break-in is off")]
+        );
+    }
+
+    #[test]
+    fn stopping_or_tuning_cuts_a_message_short() {
+        for interruption in [Command::StopMorse, Command::Tune(100)] {
+            let mut commands = ready();
+            commands.push((0, morse(1, "CQ CQ CQ CQ CQ DE W1AW W1AW W1AW K")));
+            commands.push((400, interruption));
+            assert_eq!(converse(commands, 800), [(1, SendState::Sending), (1, SendState::Stopped)]);
+        }
+    }
 
     #[test]
     fn merges_only_neighbouring_repeats() {

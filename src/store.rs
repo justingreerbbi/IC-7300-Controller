@@ -40,6 +40,8 @@ pub struct Config {
     pub port: Option<String>,
     /// The speed that last worked, tried first next time.
     pub baud: Option<u32>,
+    /// A sound input the user picked for Morse. `None` uses the radio's own.
+    pub audio: Option<String>,
 }
 
 pub struct Store {

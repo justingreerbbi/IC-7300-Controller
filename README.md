@@ -33,7 +33,8 @@ view. The code is shared between Windows, macOS and Linux.
 | Filters | FIL1, FIL2 and FIL3, with adjustable width. |
 | Receive | Volume, RF gain, squelch, preamp, attenuator, AGC, noise blanker, noise reduction and auto notch. |
 | VFO | Switch between A and B, copy one to the other, and turn split on or off. |
-| Transmit power | Set the power level. The app [cannot start a transmission](#transmit-safety). |
+| Morse | Type a message and the radio sends it in Morse. What the radio hears comes back as text, in a [messenger window](#send-and-receive-morse). |
+| Transmit power | Set the power level. The app only transmits [when you send a Morse message](#transmit-safety). |
 | Meters | S-meter on receive. Power, SWR and ALC while the radio transmits. |
 | Clock | UTC time for your log. |
 | Presets | Save a frequency with its settings and recall everything in one click. |
@@ -47,7 +48,7 @@ light or dark theme.
 
 | System | Status |
 |--------|--------|
-| Windows 11 | Tested with an IC-7300. The waterfall has only been tested with the simulated radio so far. |
+| Windows 11 | Tested with an IC-7300. Sending Morse has only been tested with the simulated radio so far. |
 | macOS | Not tested yet |
 | Linux | Not tested yet |
 
@@ -72,7 +73,7 @@ connect to them.
 On Linux, install the build packages first. On Debian or Ubuntu:
 
 ```sh
-sudo apt install libudev-dev libxkbcommon-dev libfontconfig1-dev pkg-config
+sudo apt install libudev-dev libasound2-dev libxkbcommon-dev libfontconfig1-dev pkg-config
 ```
 
 For a macOS app bundle:
@@ -129,6 +130,34 @@ radio's screen.
 - Use **−** and **+** to step the underlined digit.
 - Type a frequency in **Go to MHz** and press Enter. `14.074`, `14,074` and `14.074.000` all work.
 
+### Send and receive Morse
+
+Select **Morse** at the top of the main window. It opens a second window that works like a messenger:
+what the radio hears is on the left, what you send is on the right, and each transmission is its own
+line with its UTC time.
+
+![The Morse window during a contact](docs/images/morse.png)
+
+To send:
+
+1. Put the radio in CW. If it is in another mode, the window offers a **Switch to CW** button.
+2. Turn on **Break-in**. The radio only transmits typed messages while it is on.
+3. Set the speed and power, type your message and press Enter.
+
+**Stop** or the Esc key cuts a message short. So does changing the frequency, band, mode or VFO in the
+app, or closing the window. You can send letters, numbers and `/ ? . , - : ' ( ) = + " @`.
+
+To receive, tune until the signal sounds like your usual CW pitch. The app listens within 200 Hz of it,
+from about 5 to 60 words per minute, and starts a new line after two seconds of silence. A `_` stands
+for a letter it could not make out. Clear signals with steady timing read well. Weak, crowded or
+unevenly keyed ones come out patchy, as with any decoder.
+
+The radio keys the Morse itself, but it cannot decode it. The app does that from the radio's sound,
+which comes over the same USB cable. If nothing appears, check the list at the top of the window. The
+sound does not depend on the radio's volume knob.
+
+### 60 meters
+
 The 60 m button goes to 5.3305 MHz USB, the first US channel, because the radio has no memory for that
 band. Band limits follow the US band plan and only decide which button is highlighted.
 
@@ -170,8 +199,9 @@ To use another folder, set the `IC7300_DATA_DIR` environment variable.
 
 ## Transmit safety
 
-The app has no transmit button and never sends the radio a command to transmit, send CW or start the
-tuner.
+The app transmits in one case only: when you send a message in the Morse window, with the radio in CW
+and break-in on. It has no other transmit button and never starts the tuner. Check your antenna, power
+and frequency before you send.
 
 The IC-7300 can also be set to transmit when a program raises one of the USB port's control lines. The
 app keeps those lines low. On macOS and Linux, the system itself raises them for a moment whenever a
@@ -188,6 +218,8 @@ You are responsible for operating within your license.
 | The port is in use by another program | Close other radio software, such as a logger or WSJT-X. Only one program can use the port at a time. The app connects when the port is free. |
 | The radio is connected but not answering | Turn the radio on. If it is on, check that `USB Serial Function` in its Connectors menu is set to `CI-V`. |
 | No permission to use the port (Linux) | Add your user to the `dialout` group, then sign out and back in. |
+| The Morse window shows no text | Check that the radio is in CW and the signal is at your CW pitch. On the radio, `ACC/USB Output Select` in the Connectors menu should be `AF`. |
+| A Morse message says the radio did not transmit | Check that break-in is on and that the frequency is one the radio can transmit on. |
 | There is no waterfall | [Change the two USB settings](#turn-on-the-waterfall) on the radio. |
 | The app is slow to follow the radio | Raise the [CI-V speed](#turn-on-the-waterfall). |
 
@@ -198,6 +230,8 @@ You are responsible for operating within your license.
 | `src/civ.rs` | Icom CI-V message format |
 | `src/radio.rs` | Finding the radio and every command the app sends |
 | `src/scope.rs` | Decoding and drawing the spectrum and waterfall |
+| `src/morse.rs` | Morse code and the decoder |
+| `src/audio.rs` | Listening to the radio's sound input |
 | `src/simulator.rs` | The simulated radio |
 | `src/worker.rs` | The thread that talks to the radio, so a slow link never freezes the window |
 | `src/store.rs` | Presets and settings on disk |
@@ -214,6 +248,7 @@ With a radio connected and the app closed:
 
 ```sh
 cargo run --example probe                       # reads the radio, changes nothing
+cargo run --example listen                      # prints the Morse the radio hears
 cargo run --example hardware_check -- --write   # changes each setting, checks it, restores it
 ```
 
