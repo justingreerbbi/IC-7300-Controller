@@ -2,13 +2,14 @@
 
 use ic7300_controller::bands::{BANDS, band_at};
 use ic7300_controller::radio::{self, MAX_HZ, MIN_HZ, Meters, Mode, Param, PortEntry};
+use ic7300_controller::scope::{History, SPANS, Sweep};
 use ic7300_controller::store::{self, Config, Preset, Store};
 use ic7300_controller::worker::{self, Command, Event, Snapshot};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
 
@@ -26,6 +27,7 @@ struct Desk {
     state: Snapshot,
     params: Rc<VecModel<i32>>,
     notice_timer: Timer,
+    history: History,
 }
 
 type Shared = Rc<RefCell<Desk>>;
@@ -41,7 +43,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let config = store.config();
     let (presets, problem) = store.presets();
 
-    let radio = worker::spawn(|event| {
+    let (radio, radio_thread) = worker::spawn(|event| {
         let _ = slint::invoke_from_event_loop(move || {
             DESK.with_borrow(|desk| {
                 if let Some(desk) = desk {
@@ -55,6 +57,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let app = window.global::<App>();
     app.set_params(ModelRc::from(params.clone()));
     app.set_bands(labels(BANDS.iter().map(|b| b.label)));
+    app.set_spans(ModelRc::new(SPANS.iter().map(|&hz| span_label(hz)).collect::<VecModel<_>>()));
     app.set_modes(labels(Mode::ALL.iter().map(|m| m.label())));
 
     let mut desk = Desk {
@@ -68,6 +71,7 @@ fn main() -> Result<(), slint::PlatformError> {
         state: Snapshot::default(),
         params,
         notice_timer: Timer::default(),
+        history: History::default(),
     };
     desk.list_ports();
     desk.show_presets(None);
@@ -78,8 +82,22 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let desk = Rc::new(RefCell::new(desk));
     connect_callbacks(&app, &desk);
-    DESK.set(Some(desk));
-    window.run()
+    DESK.set(Some(desk.clone()));
+
+    app.set_utc(utc_now().into());
+    let clock = Timer::default();
+    let weak = window.as_weak();
+    clock.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+        if let Some(window) = weak.upgrade() {
+            window.global::<App>().set_utc(utc_now().into());
+        }
+    });
+
+    let result = window.run();
+    // Dropping the real sender ends the radio thread, which first tidies up on the radio.
+    desk.borrow_mut().radio = std::sync::mpsc::channel().0;
+    let _ = radio_thread.join();
+    result
 }
 
 fn labels<'a>(items: impl Iterator<Item = &'a str>) -> ModelRc<SharedString> {
@@ -112,6 +130,19 @@ fn connect_callbacks(app: &App, desk: &Shared) {
     });
     on!(on_set_band, |d, i| d.send(Command::Band(i as usize)));
     on!(on_select_vfo, |d, b| d.send(Command::Vfo(b)));
+    on!(on_set_span, |d, i| if let Some(&hz) = SPANS.get(i as usize) {
+        d.send(Command::Span(hz));
+    });
+    on!(on_set_scope_fixed, |d, fixed| d.send(Command::ScopeFixed(fixed)));
+    on!(on_tune_at, |d, at| if let Some(hz) = d.frequency_at(at) {
+        d.send(Command::Frequency(hz.clamp(MIN_HZ, MAX_HZ)));
+    });
+    on!(on_tune_steps, |d, n| d.send(Command::Tune(i64::from(n) * d.tuning_step() as i64)));
+    // The window asks for this while drawing, so it must not insist on the borrow.
+    let shared = desk.clone();
+    app.on_scope_frequency(move |at| {
+        shared.try_borrow().ok().and_then(|d| d.frequency_at(at)).map(format_mhz).unwrap_or_default().into()
+    });
     on!(on_copy_vfo, |d| d.send(Command::CopyVfo));
     app.on_width_text(|mode, step| width_text(mode, step).into());
 
@@ -200,6 +231,11 @@ impl Desk {
                 self.save_config();
             }
             Event::Offline(reason) => self.show_link(Link::Offline, reason, ""),
+            Event::ScopeAvailable(available) => {
+                self.history.clear();
+                self.with_app(|app| app.set_scope_available(available));
+            }
+            Event::Sweeps(sweeps) => self.show_sweeps(sweeps),
             Event::Notice(text) => self.notify(text, false),
             Event::State(state) => self.show_state(state),
         }
@@ -241,6 +277,54 @@ impl Desk {
             app.set_ready(state.mode.is_some());
         });
         self.state = state;
+        self.show_passband();
+    }
+
+    fn show_sweeps(&mut self, sweeps: Vec<Sweep>) {
+        let before = self.history.latest().map(|s| (s.low, s.high, s.fixed));
+        for sweep in sweeps {
+            self.history.push(sweep);
+        }
+        let Some(view) = self.history.latest().map(|s| (s.low, s.high, s.fixed)) else { return };
+        self.with_app(|app| {
+            app.set_trace(slint::Image::from_rgba8(self.history.trace()));
+            app.set_waterfall(slint::Image::from_rgba8(self.history.waterfall()));
+            if before != Some(view) {
+                let (low, high, fixed) = view;
+                app.set_scope_fixed(fixed);
+                if let (false, Some(i)) = (fixed, SPANS.iter().position(|&s| u64::from(s) * 2 == high - low))
+                {
+                    app.set_span_index(i as i32);
+                }
+                let labels = (0..5).map(|i| format_tick(low + (high - low) * i / 4).into());
+                app.set_scope_labels(ModelRc::new(labels.collect::<VecModel<SharedString>>()));
+            }
+        });
+        self.show_passband();
+    }
+
+    fn show_passband(&self) {
+        let (Some(view), Some(m)) = (self.history.latest(), self.state.mode) else { return };
+        let span = (view.high - view.low) as f32;
+        let dial = self.state.frequency as i64 - view.low as i64;
+        let (low, high) = m.mode.passband(m.filter, self.state.width);
+        self.with_app(|app| {
+            app.set_dial(dial as f32 / span);
+            app.set_passband_start((dial + low) as f32 / span);
+            app.set_passband_width((high - low) as f32 / span);
+        });
+    }
+
+    fn tuning_step(&self) -> u64 {
+        self.state.mode.map_or(100, |m| m.mode.tuning_step())
+    }
+
+    /// The frequency at a place across the scope, rounded to what suits the mode.
+    fn frequency_at(&self, at: f32) -> Option<u64> {
+        let view = self.history.latest()?;
+        let hz = view.low + ((view.high - view.low) as f64 * f64::from(at.clamp(0.0, 1.0))) as u64;
+        let step = self.tuning_step();
+        Some((hz + step / 2) / step * step)
     }
 
     fn go_to(&mut self, text: &str) -> bool {
@@ -368,6 +452,20 @@ fn width_text(mode: i32, step: i32) -> String {
     if hz < 1000 { format!("{hz} Hz") } else { format!("{:.1} kHz", f64::from(hz) / 1000.0) }
 }
 
+fn span_label(hz: u32) -> SharedString {
+    format!("± {} kHz", f64::from(hz) / 1000.0).into()
+}
+
+fn format_tick(hz: u64) -> String {
+    format!("{}.{:04}", hz / 1_000_000, hz % 1_000_000 / 100)
+}
+
+/// Hams keep their logs in UTC.
+fn utc_now() -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("{:02}:{:02}:{:02} UTC", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60)
+}
+
 fn describe(hz: u64, state: &Snapshot) -> String {
     let mode = state.mode.map_or("", |m| m.mode.label());
     format!("{} {mode}", format_mhz(hz))
@@ -397,7 +495,10 @@ fn read_meter(m: &Meters) -> (f32, String) {
         // The radio's scale: 143 is 50 %, 213 is 100 %.
         let p = f32::from(m.power);
         let percent = if p <= 143.0 { p / 143.0 * 50.0 } else { 50.0 + (p - 143.0) / 70.0 * 50.0 };
-        return ((p / FULL).min(1.0), format!("TX {percent:.0}%  SWR {}", swr(m.swr)));
+        return ((p / FULL).min(1.0), {
+            let alc = (f32::from(m.alc) / 1.2).min(100.0);
+            format!("TX {percent:.0}%  SWR {}  ALC {alc:.0}%", swr(m.swr))
+        });
     }
     let s = f32::from(m.signal);
     let text = if s <= 120.0 {

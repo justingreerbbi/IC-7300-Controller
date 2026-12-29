@@ -1,0 +1,118 @@
+import { Palette, ComboBox } from "std-widgets.slint";
+import { App } from "state.slint";
+import { Theme, Label, Choices } from "controls.slint";
+
+// The spectrum and waterfall stay dark in both themes, so weak signals keep their contrast.
+export component Scope {
+    min-height: 230px;
+    vertical-stretch: 1;
+
+    VerticalLayout {
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 0;
+            Label {
+                text: touch.has-hover ? App.scope-frequency(touch.mouse-x / touch.width) + " MHz" : "Scope";
+                horizontal-stretch: 1;
+            }
+            Choices {
+                width: 130px;
+                options: ["Center", "Fixed"];
+                selected: App.scope-fixed ? 1 : 0;
+                enabled: App.ready;
+                chosen(i) => { App.set-scope-fixed(i == 1); }
+            }
+            ComboBox {
+                width: 130px;
+                accessible-label: "Span";
+                enabled: App.ready && !App.scope-fixed;
+                model: App.spans;
+                current-index <=> App.span-index;
+                selected => { App.set-span(self.current-index); }
+            }
+        }
+
+        view := Rectangle {
+            vertical-stretch: 1;
+            border-radius: 6px;
+            clip: true;
+            background: #0a0e16;
+
+            Image {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: parent.height * 0.36;
+                source: App.trace;
+                image-fit: fill;
+            }
+            Image {
+                x: 0;
+                y: parent.height * 0.36;
+                width: 100%;
+                height: parent.height * 0.64;
+                source: App.waterfall;
+                image-fit: fill;
+            }
+
+            // What the receiver hears.
+            Rectangle {
+                x: parent.width * App.passband-start;
+                width: max(2px, parent.width * App.passband-width);
+                background: #ffffff20;
+            }
+            Rectangle {
+                x: parent.width * App.dial - 0.5px;
+                width: 1px;
+                background: #ff8c28;
+            }
+            if touch.has-hover: Rectangle {
+                x: touch.mouse-x;
+                width: 1px;
+                background: #ffffff70;
+            }
+
+            touch := TouchArea {
+                enabled: App.ready;
+                mouse-cursor: crosshair;
+                clicked => { App.tune-at(self.mouse-x / self.width); }
+                scroll-event(e) => {
+                    if e.delta-y != 0 {
+                        App.tune-steps(e.delta-y > 0 ? 1 : -1);
+                    }
+                    accept
+                }
+            }
+        }
+
+        Rectangle {
+            height: 14px;
+            for text[i] in App.scope-labels: Label {
+                text: text;
+                font-size: 11px;
+                width: 80px;
+                x: (parent.width - self.width) * i / 4;
+                horizontal-alignment: i == 0 ? left : i == 4 ? right : center;
+            }
+        }
+    }
+}
+
+export component ScopeHelp inherits Rectangle {
+    vertical-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.line;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        Text { text: "Turn on the waterfall"; font-weight: 600; }
+        Text {
+            text: "The radio only sends its scope at the fastest USB setting. On the radio, open MENU > SET > Connectors > CI-V, set CI-V USB Port to \"Unlink from [REMOTE]\", then set CI-V USB Baud Rate to 115200. The app reconnects by itself.";
+            wrap: word-wrap;
+            color: Theme.quiet;
+        }
+    }
+}

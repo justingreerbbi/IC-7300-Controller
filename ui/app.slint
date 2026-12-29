@@ -2,6 +2,7 @@ import { Palette, Button, LineEdit, ScrollView, ComboBox, AboutSlint, VerticalBo
 import { App, Link, PresetRow } from "state.slint";
 import { Theme, Label, Choices, Level, Toggle } from "controls.slint";
 import { Frequency } from "frequency.slint";
+import { Scope, ScopeHelp } from "scope.slint";
 
 export { App, Link, PresetRow }
 
@@ -145,7 +146,7 @@ component Meter {
         }
         Text {
             text: App.ready ? App.meter-text : "";
-            width: 132px;
+            width: 200px;
             horizontal-alignment: right;
             vertical-alignment: top;
             color: App.transmitting ? Theme.warning : Palette.foreground;
@@ -167,12 +168,13 @@ component Controls {
 
     VerticalLayout {
         padding: 24px;
-        padding-top: 12px;
-        spacing: 18px;
-        alignment: start;
+        padding-top: 8px;
+        spacing: 14px;
 
         Frequency { enabled: App.ready; }
         Meter { }
+        if App.scope-available: Scope { }
+        if App.link == Link.connected && !App.scope-available: ScopeHelp { }
 
         HorizontalLayout {
             spacing: 24px;
@@ -270,6 +272,9 @@ component Controls {
                 }
             }
         }
+
+        // Takes the spare height when there is no scope to fill it.
+        if !App.scope-available: Rectangle { vertical-stretch: 1000; }
     }
 }
 
@@ -312,7 +317,7 @@ export component MainWindow inherits Window {
     title: "IC-7300 Controller";
     icon: @image-url("../assets/icon.png");
     preferred-width: 1160px;
-    preferred-height: 660px;
+    preferred-height: 920px;
     min-width: 1080px;
     min-height: 600px;
     background: Palette.background;
@@ -348,6 +353,7 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                     color: Theme.quiet;
                 }
+                Text { text: App.utc; vertical-alignment: center; color: Theme.quiet; }
                 Button {
                     text: root.settings-open ? "Done" : "Connection";
                     clicked => {
@@ -360,7 +366,12 @@ export component MainWindow inherits Window {
             if !root.settings-open: ScrollView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: always-off;
-                Controls { width: parent.visible-width; }
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, controls.min-height);
+                controls := Controls {
+                    width: parent.content-width;
+                    height: parent.content-height;
+                }
             }
             if App.notice != "": Rectangle {
                 height: 44px;

@@ -2,11 +2,15 @@
 
 use crate::bands::{BANDS, SIXTY_METERS};
 use crate::radio::{self, Error, Found, MAX_HZ, MIN_HZ, Meters, Mode, ModeSet, Param, Radio, Result};
+use crate::scope::Sweep;
 use crate::store::Preset;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const RETRY: Duration = Duration::from_secs(3);
+/// The only speed at which the radio streams its scope.
+const SCOPE_BAUD: u32 = 115_200;
 /// Consecutive silent polls before the radio counts as gone.
 const MAX_SILENCE: u32 = 3;
 
@@ -29,6 +33,9 @@ pub enum Command {
     Vfo(bool),
     CopyVfo,
     Recall(Box<Preset>),
+    /// Half-width of the scope in hertz.
+    Span(u32),
+    ScopeFixed(bool),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -43,19 +50,26 @@ pub struct Snapshot {
 #[derive(Debug, Clone)]
 pub enum Event {
     Searching,
-    Connected { path: String, baud: u32 },
+    Connected {
+        path: String,
+        baud: u32,
+    },
     Offline(String),
     State(Snapshot),
     Notice(String),
+    /// Whether the radio will stream its scope at its current settings.
+    ScopeAvailable(bool),
+    Sweeps(Vec<Sweep>),
 }
 
-pub fn spawn(on_event: impl Fn(Event) + Send + 'static) -> Sender<Command> {
+/// The thread ends, and puts the radio's scope switches back, when the sender is dropped.
+pub fn spawn(on_event: impl Fn(Event) + Send + 'static) -> (Sender<Command>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("radio".into())
         .spawn(move || run(&rx, &on_event))
         .expect("the system can start a thread");
-    tx
+    (tx, thread)
 }
 
 fn run(rx: &Receiver<Command>, emit: &dyn Fn(Event)) {
@@ -102,7 +116,11 @@ fn run(rx: &Receiver<Command>, emit: &dyn Fn(Event)) {
                     *baud = Some(speed);
                     offline.clear();
                     emit(Event::Connected { path, baud: speed });
-                    session = Some(Session::new(radio));
+                    let mut new = Session::new(radio);
+                    // At slower speeds sweeps would crowd out everything else, and the radio refuses.
+                    let scope = speed == SCOPE_BAUD && new.radio.start_scope().is_ok();
+                    emit(Event::ScopeAvailable(scope));
+                    session = Some(new);
                 }
                 Err(e) => {
                     let reason = e.to_string();
@@ -149,6 +167,13 @@ struct Session {
     last_poll: Instant,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Nothing to do if the radio is already gone.
+        let _ = self.radio.stop_scope();
+    }
+}
+
 impl Session {
     fn new(radio: Radio) -> Session {
         Session {
@@ -190,7 +215,11 @@ impl Session {
         }
         // On a fast link there is no point polling harder than the eye can follow.
         if let Some(rest) = Duration::from_millis(50).checked_sub(self.last_poll.elapsed()) {
-            std::thread::sleep(rest);
+            self.radio.listen(rest)?;
+        }
+        let sweeps = self.radio.take_sweeps();
+        if !sweeps.is_empty() {
+            emit(Event::Sweeps(sweeps));
         }
         self.last_poll = Instant::now();
         Ok(())
@@ -276,6 +305,8 @@ impl Session {
                 self.refresh_mode()?;
                 self.refresh_params()?;
             }
+            Command::Span(hz) => self.radio.set_span(*hz)?,
+            Command::ScopeFixed(fixed) => self.radio.set_scope_fixed(*fixed)?,
             Command::CopyVfo => self.radio.equalize_vfos()?,
             Command::Recall(preset) => return self.recall(preset),
         }

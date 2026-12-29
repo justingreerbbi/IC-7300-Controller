@@ -4,6 +4,8 @@
 //! serial control lines are held low because the radio can be set to transmit on DTR or RTS.
 
 use crate::civ::{self, Decoder, Frame};
+use crate::scope::{Assembler, Sweep};
+use crate::simulator;
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortInfo, SerialPortType};
 use std::fmt;
@@ -98,6 +100,32 @@ impl Mode {
             Mode::Am => Some(49),
             Mode::Rtty | Mode::RttyR => Some(31),
             _ => Some(40),
+        }
+    }
+
+    /// Lowest and highest frequency the filter lets through, in hertz from the dial frequency.
+    pub fn passband(self, filter: u8, step: Option<u8>) -> (i64, i64) {
+        let width = match (self, step) {
+            (Mode::Fm, _) | (_, None) => [15_000, 10_000, 7_000][usize::from(filter.clamp(1, 3)) - 1],
+            (_, Some(step)) => i64::from(self.width_hz(step)),
+        };
+        let center = match self {
+            Mode::Usb => 1_500,
+            Mode::Lsb => -1_500,
+            // Halfway between the two tones, 170 Hz apart.
+            Mode::Rtty => -85,
+            Mode::RttyR => 85,
+            _ => 0,
+        };
+        (center - width / 2, center + width / 2)
+    }
+
+    /// The spacing that suits tuning by eye in this mode.
+    pub fn tuning_step(self) -> u64 {
+        match self {
+            Mode::Cw | Mode::CwR | Mode::Rtty | Mode::RttyR => 10,
+            Mode::Lsb | Mode::Usb => 100,
+            Mode::Am | Mode::Fm => 1_000,
         }
     }
 
@@ -218,6 +246,7 @@ pub struct Meters {
     pub transmitting: bool,
     pub power: u16,
     pub swr: u16,
+    pub alc: u16,
 }
 
 /// Lets tests stand in for the serial port.
@@ -247,6 +276,10 @@ pub struct Radio {
     decoder: Decoder,
     address: u8,
     timeout: Duration,
+    assembler: Assembler,
+    sweeps: Vec<Sweep>,
+    /// The scope switches as they were before the app turned them on.
+    scope_before: Option<[u8; 2]>,
 }
 
 impl Radio {
@@ -264,7 +297,15 @@ impl Radio {
     }
 
     pub fn with_link(link: Box<dyn Link>) -> Radio {
-        Radio { link, decoder: Decoder::default(), address: civ::IC7300, timeout: Duration::from_millis(200) }
+        Radio {
+            link,
+            decoder: Decoder::default(),
+            address: civ::IC7300,
+            timeout: Duration::from_millis(200),
+            assembler: Assembler::default(),
+            sweeps: Vec::new(),
+            scope_before: None,
+        }
     }
 
     /// Confirms an IC-7300 is listening at `address`. Address 0 reaches a radio whose address
@@ -283,27 +324,88 @@ impl Radio {
     /// Sends a command and returns the sender and the data after the echoed command bytes.
     /// An acknowledgement gives empty data.
     fn request(&mut self, command: &[u8], data: &[u8]) -> Result<(u8, Vec<u8>)> {
-        // Anything still buffered belongs to an earlier exchange.
-        self.decoder.clear();
         let mut body = command.to_vec();
         body.extend_from_slice(data);
         let sent = civ::encode(self.address, &body);
         self.link.send(&sent).map_err(port_error)?;
 
         let deadline = Instant::now() + self.timeout;
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 1024];
         loop {
             while let Some(frame) = self.decoder.next_frame() {
+                if self.keep_scope_data(&frame) {
+                    continue;
+                }
                 if let Some(result) = self.match_reply(frame, command, !data.is_empty()) {
                     return result;
                 }
             }
             if Instant::now() >= deadline {
+                // Whatever is half received belongs to this failed exchange.
+                self.decoder.clear();
                 return Err(Error::Timeout);
             }
             let n = self.link.receive(&mut buf).map_err(port_error)?;
             self.decoder.push(&buf[..n]);
         }
+    }
+
+    fn keep_scope_data(&mut self, frame: &Frame) -> bool {
+        match frame.body.as_slice() {
+            [0x27, 0x00, data @ ..] if frame.from != civ::CONTROLLER => {
+                self.sweeps.extend(self.assembler.push(data));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Collects scope data for a while, instead of sleeping between polls.
+    pub fn listen(&mut self, time: Duration) -> Result<()> {
+        let deadline = Instant::now() + time;
+        let mut buf = [0u8; 1024];
+        while Instant::now() < deadline {
+            let n = self.link.receive(&mut buf).map_err(port_error)?;
+            self.decoder.push(&buf[..n]);
+            while let Some(frame) = self.decoder.next_frame() {
+                self.keep_scope_data(&frame);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take_sweeps(&mut self) -> Vec<Sweep> {
+        std::mem::take(&mut self.sweeps)
+    }
+
+    /// Asks the radio to stream its scope. It refuses unless its USB port runs at 115200 baud
+    /// and is unlinked from the REMOTE jack.
+    pub fn start_scope(&mut self) -> Result<()> {
+        let mut before = [0; 2];
+        for (command, was) in [0x10, 0x11].into_iter().zip(&mut before) {
+            *was = self.read(&[0x27, command])?.first().copied().ok_or(Error::BadReply)?;
+        }
+        self.scope_before = Some(before);
+        self.write(&[0x27, 0x10], &[1])?;
+        self.write(&[0x27, 0x11], &[1])
+    }
+
+    /// Puts the scope switches back as they were.
+    pub fn stop_scope(&mut self) -> Result<()> {
+        if let Some([scope, output]) = self.scope_before.take() {
+            self.write(&[0x27, 0x11], &[output])?;
+            self.write(&[0x27, 0x10], &[scope])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_scope_fixed(&mut self, fixed: bool) -> Result<()> {
+        self.write(&[0x27, 0x14], &[0, fixed.into()])
+    }
+
+    /// Sets the half-width shown in center mode.
+    pub fn set_span(&mut self, hz: u32) -> Result<()> {
+        self.write(&[0x27, 0x15], &[&[0][..], &civ::encode_freq(hz.into())].concat())
     }
 
     /// Ignores our own echo, transceive broadcasts and replies to earlier requests.
@@ -408,6 +510,7 @@ impl Radio {
         if transmitting {
             m.power = self.meter(0x11)?;
             m.swr = self.meter(0x12)?;
+            m.alc = self.meter(0x13)?;
         } else {
             m.signal = self.meter(0x02)?;
         }
@@ -536,6 +639,9 @@ pub fn connect(path: &str, hint: Option<u32>) -> Result<Found> {
 /// Finds the radio. Only ports with the radio's USB chip are probed, so other serial
 /// devices never receive stray bytes.
 pub fn find(hint: Option<u32>) -> Result<Found> {
+    if simulator::enabled() {
+        return Ok(simulator::connect());
+    }
     let mut last = Error::Port("No IC-7300 found. Check the USB cable and that the radio is on.".into());
     for port in list_ports().into_iter().filter(|p| p.likelihood > 0) {
         match connect(&port.path, hint) {
@@ -619,6 +725,8 @@ mod tests {
         assert_eq!(Mode::Usb.width_hz(40), 3600);
         assert_eq!(Mode::Rtty.width_hz(31), 2700);
         assert_eq!(Mode::Am.width_hz(49), 10_000);
+        assert_eq!(Mode::Lsb.passband(1, Some(34)), (-3_000, 0));
+        assert_eq!(Mode::Fm.passband(2, None), (-5_000, 5_000));
     }
 
     #[test]

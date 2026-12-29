@@ -29,6 +29,19 @@ export global App {
     in property <float> meter;
     in property <string> meter-text;
 
+    in property <bool> scope-available;
+    in property <image> trace;
+    in property <image> waterfall;
+    in property <bool> scope-fixed;
+    in property <[string]> spans;
+    in-out property <int> span-index;
+    in property <[string]> scope-labels;
+    // Positions across the scope, from 0 to 1.
+    in property <float> dial: -1;
+    in property <float> passband-start: -1;
+    in property <float> passband-width;
+    in property <string> utc;
+
     in property <[PresetRow]> presets;
     in-out property <int> active-preset: -1;
     in property <string> suggested-name;
@@ -51,6 +64,11 @@ export global App {
     callback set-param(int, int);
     callback set-band(int);
     callback select-vfo(bool);
+    callback set-span(int);
+    callback set-scope-fixed(bool);
+    callback tune-at(float);
+    callback tune-steps(int);
+    pure callback scope-frequency(float) -> string;
     callback copy-vfo();
 
     callback recall(int);

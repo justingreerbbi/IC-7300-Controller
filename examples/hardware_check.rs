@@ -116,6 +116,31 @@ fn exercise_vfos(r: &mut Radio) -> radio::Result<bool> {
     Ok(ok)
 }
 
+/// Streams the scope for a few seconds, where the radio's USB speed allows it.
+fn exercise_scope(r: &mut Radio, baud: u32) -> radio::Result<bool> {
+    if baud != 115_200 {
+        println!("skip scope: it needs 115200 baud, and the radio is at {baud}");
+        return Ok(true);
+    }
+    let here = r.frequency()?;
+    r.start_scope()?;
+    r.listen(Duration::from_secs(3))?;
+    let sweeps = r.take_sweeps();
+    // The controls must still work while sweeps are arriving.
+    let steady = (0..20).all(|_| matches!(r.frequency(), Ok(f) if f == here));
+    r.stop_scope()?;
+    if let Some(s) = sweeps.last() {
+        println!(
+            "     {} sweeps in 3 s, {} to {} Hz, peak {:?}",
+            sweeps.len(),
+            s.low,
+            s.high,
+            s.levels.iter().max()
+        );
+    }
+    Ok(check("scope sweeps arrive", true, sweeps.len() >= 3) & check("control while streaming", true, steady))
+}
+
 fn restore(r: &mut Radio, was: &Reading) -> radio::Result<()> {
     r.set_frequency(was.frequency)?;
     r.set_mode(was.mode)?;
@@ -142,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let result = exercise(r, &was).and_then(|ok| Ok(exercise_vfos(r)? & ok));
+    let result = exercise(r, &was).and_then(|ok| Ok(exercise_vfos(r)? & exercise_scope(r, found.baud)? & ok));
     // One more try covers a radio that was busy the first time.
     if restore(r, &was).is_err() {
         restore(r, &was).map_err(|e| format!("could not restore the radio ({e}); it was {was:?}"))?;

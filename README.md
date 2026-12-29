@@ -10,8 +10,8 @@
 
 ![The main window with the 20 m FT8 preset active](docs/images/main-dark.png)
 
-Plug in the radio, open the app, and it finds the IC-7300 and connects. Tune, change modes and
-filters, and save the frequencies you use as presets that bring back all their settings in one click.
+Plug in the radio, open the app, and it finds the IC-7300 and connects. Watch the band on a live
+waterfall, click a signal to tune to it, change modes and filters, and save the frequencies you use as presets that bring back all their settings in one click.
 
 It is written in Rust with [Slint](https://slint.dev) and compiles to a single program with no web
 view. The code is shared between Windows, macOS and Linux.
@@ -26,6 +26,7 @@ view. The code is shared between Windows, macOS and Linux.
 | Area | What you can do |
 |------|-----------------|
 | Connection | Find the radio and its serial speed automatically, or pick a port yourself. The app reconnects after the cable is unplugged or the radio is turned off. |
+| Waterfall | See the radio's own spectrum scope live, with your filter's passband marked. Click a signal to tune to it. Needs [one radio setting](#turn-on-the-waterfall). |
 | Tuning | Scroll over a digit, step with the arrow keys or buttons, or type a frequency. Covers the radio's full 0.030 to 74.800 MHz receive range. |
 | Bands | One button each for 160 to 6 meters. Each returns to where the radio was last tuned on that band. |
 | Modes | LSB, USB, CW, CW-R, RTTY, RTTY-R, AM and FM, with data mode where the radio offers it. |
@@ -33,7 +34,8 @@ view. The code is shared between Windows, macOS and Linux.
 | Receive | Volume, RF gain, squelch, preamp, attenuator, AGC, noise blanker, noise reduction and auto notch. |
 | VFO | Switch between A and B, copy one to the other, and turn split on or off. |
 | Transmit power | Set the power level. The app [cannot start a transmission](#transmit-safety). |
-| Meters | S-meter on receive. Power and SWR while the radio transmits. |
+| Meters | S-meter on receive. Power, SWR and ALC while the radio transmits. |
+| Clock | UTC time for your log. |
 | Presets | Save a frequency with its settings and recall everything in one click. |
 
 Changes made on the radio's own knobs and buttons show up in the app. It also follows your system's
@@ -45,7 +47,7 @@ light or dark theme.
 
 | System | Status |
 |--------|--------|
-| Windows 11 | Tested with an IC-7300 |
+| Windows 11 | Tested with an IC-7300. The waterfall has only been tested with the simulated radio so far. |
 | macOS | Not tested yet |
 | Linux | Not tested yet |
 
@@ -80,10 +82,21 @@ cargo install cargo-bundle
 cargo bundle --release
 ```
 
-### Make it respond faster
+### Turn on the waterfall
 
-The app works at any CI-V speed the radio offers, but a slow setting makes it lag. On the radio, open
-`MENU > SET > Connectors > CI-V` and set `CI-V USB Baud Rate` to `115200`. The app adjusts by itself.
+The radio only sends its scope over USB at its fastest setting. On the radio, open
+`MENU > SET > Connectors > CI-V` and set:
+
+1. `CI-V USB Port` to `Unlink from [REMOTE]`
+2. `CI-V USB Baud Rate` to `115200`
+
+The app reconnects by itself. Everything except the waterfall also works at slower speeds, but the app
+responds more slowly.
+
+### Try it without a radio
+
+Set the `IC7300_SIMULATE` environment variable to `1` before you open the app, and it runs with a
+simulated radio and made-up signals.
 
 ## Using the app
 
@@ -93,6 +106,20 @@ The app looks for the radio each time it opens. To search again or choose a port
 **Connection**.
 
 ![The connection page](docs/images/connection.png)
+
+### Waterfall
+
+The top of the scope shows signals now, and the waterfall below shows the last few seconds. The orange
+line is your frequency and the shaded area is what the filter lets through.
+
+- **Click** a signal to tune to it. The frequency is rounded to suit the mode: 10 Hz for CW and RTTY,
+  100 Hz for SSB, and 1 kHz for AM and FM.
+- **Scroll** over it to tune in the same steps.
+- **Center** keeps your frequency in the middle, with a span from ± 2.5 to ± 500 kHz.
+- **Fixed** shows the band edges set on the radio.
+
+Signals stay lined up in the waterfall as you tune. Center, Fixed and span also change the scope on the
+radio's screen.
 
 ### Tune
 
@@ -161,7 +188,8 @@ You are responsible for operating within your license.
 | The port is in use by another program | Close other radio software, such as a logger or WSJT-X. Only one program can use the port at a time. The app connects when the port is free. |
 | The radio is connected but not answering | Turn the radio on. If it is on, check that `USB Serial Function` in its Connectors menu is set to `CI-V`. |
 | No permission to use the port (Linux) | Add your user to the `dialout` group, then sign out and back in. |
-| The app is slow to follow the radio | Raise the [CI-V speed](#make-it-respond-faster). |
+| There is no waterfall | [Change the two USB settings](#turn-on-the-waterfall) on the radio. |
+| The app is slow to follow the radio | Raise the [CI-V speed](#turn-on-the-waterfall). |
 
 ## Development
 
@@ -169,6 +197,8 @@ You are responsible for operating within your license.
 |------|----------|
 | `src/civ.rs` | Icom CI-V message format |
 | `src/radio.rs` | Finding the radio and every command the app sends |
+| `src/scope.rs` | Decoding and drawing the spectrum and waterfall |
+| `src/simulator.rs` | The simulated radio |
 | `src/worker.rs` | The thread that talks to the radio, so a slow link never freezes the window |
 | `src/store.rs` | Presets and settings on disk |
 | `src/main.rs` | Connects the window to the radio |

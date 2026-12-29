@@ -117,7 +117,7 @@ export component Frequency {
                 enabled: root.enabled;
                 placeholder-text: "Go to MHz";
                 accepted(text) => {
-                    if App.go-to(text) { self.text = ""; }
+                    if text != "" && App.go-to(text) { self.text = ""; }
                 }
             }
         }
